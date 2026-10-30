@@ -1,8 +1,9 @@
 # yanvpn
 
-A personal VPN: one always-on server in your house, an iOS phone and a Linux
-or Windows laptop as clients. The server can run Ubuntu or Windows. Built for
-a network that filters DNS, firewalls outbound traffic, **and blocks WireGuard**.
+A personal VPN: one always-on server in your house, an iOS phone and a Linux,
+Windows or macOS laptop as clients. The server can run Ubuntu or Windows.
+Built for a network that filters DNS, firewalls outbound traffic, **and blocks
+WireGuard**.
 
 ## Why WireGuard alone isn't enough
 
@@ -235,6 +236,39 @@ directory copied from either server works too (`--reality-only laptop/`).
 `yanvpn up` then dials REALITY alone, and its messages name the port it really
 uses — 8443, against a Windows server in Dual mode.
 
+#### REALITY only, on a Mac
+
+A Mac gets REALITY and nothing else. Its installer takes the same link, pasted
+when asked, or a directory holding the client's `reality.url` and
+`sing-box-version.txt`, which also pins the server's sing-box build. From a
+Windows server those two files are all the Mac needs. Keep them under
+`.client-secrets/`, which git ignores:
+
+```bash
+mkdir -m 700 -p .client-secrets/mac
+for f in reality.url sing-box-version.txt; do
+  scp "you@your-server:C:/ProgramData/yanvpn/clients/mac/$f" .client-secrets/mac/
+done
+sudo ./client/macos/install.sh .client-secrets/mac
+```
+
+Then `sudo yanvpn up`, `status` and `down` work as on Linux; macOS has no
+`doctor` or watcher yet. The installer refuses to finish unless the server's
+sing-box build accepts the config and actually starts it.
+
+sing-box on macOS routes every public address range into its tunnel but leaves
+the local network alone, and the resolver DHCP hands out usually lives there,
+so lookups would keep going to it. `yanvpn up` therefore points every network
+service's DNS at 1.1.1.1, which sing-box catches inside the tunnel, and
+`yanvpn down` puts back exactly what each service had. sing-box looks the
+server itself up through that same resolver, but sends the query straight out
+of the network interface rather than into its own tunnel. It does not use
+DNS-over-HTTPS for this: a DNS-filtering network blocks public DoH resolvers
+first, and one that answered plain DNS to anyone still reset every DoH
+connection, so the server could never be found. If the Mac restarts while
+connected, DNS stays on 1.1.1.1 — which still resolves, just outside the
+tunnel — until `sudo yanvpn down`.
+
 ### 5. Pin down a stable address
 
 ```bash
@@ -438,6 +472,7 @@ it fail.
 ```
 common/
   amneziawg-setup.sh  acquires AmneziaWG (PPA or source build), used by both ends
+  reality-link.sh     parses and validates a REALITY link, for both client installers
 server/
   lib.sh              shared state + config generation for all transports
   preflight.sh        reachability + CGNAT detection
@@ -454,6 +489,9 @@ server/
 client/linux/
   install.sh          installs whichever transports the server offered, or REALITY alone
   yanvpn              connect / doctor / fallback
+client/macos/
+  install.sh          REALITY only: sing-box, its config, and an on-demand launchd job
+  yanvpn              up / down / status, with DNS sent through the tunnel
 client/windows/       native Windows installer and fallback CLI (no WSL)
 ios/README.md         which app per transport
 ```

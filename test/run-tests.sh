@@ -102,7 +102,8 @@ TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 # ---------------------------------------------------------------------- syntax
 group "Syntax"
 for f in "$REPO"/server/*.sh "$REPO"/server/vpnctl "$REPO"/common/*.sh \
-         "$REPO"/client/linux/install.sh "$REPO"/client/linux/yanvpn "$REPO"/test/run-tests.sh; do
+         "$REPO"/client/linux/install.sh "$REPO"/client/linux/yanvpn \
+         "$REPO"/client/macos/install.sh "$REPO"/client/macos/yanvpn "$REPO"/test/run-tests.sh; do
   [[ -e $f ]] || continue
   succeeds "parses: ${f#"$REPO"/}" bash -n "$f"
 done
@@ -111,7 +112,8 @@ done
 group "Lint"
 if command -v shellcheck >/dev/null; then
   SC_FILES=("$REPO"/server/*.sh "$REPO"/server/vpnctl "$REPO"/common/*.sh
-            "$REPO"/client/linux/install.sh "$REPO"/client/linux/yanvpn "$REPO"/test/run-tests.sh)
+            "$REPO"/client/linux/install.sh "$REPO"/client/linux/yanvpn
+            "$REPO"/client/macos/install.sh "$REPO"/client/macos/yanvpn "$REPO"/test/run-tests.sh)
   errs=$(shellcheck -S error -f gcc "${SC_FILES[@]}" 2>/dev/null | grep -c ': error:')
   eq "no shellcheck errors" "$errs" "0"
   # Kept at zero. The few unavoidable cases carry explicit disable directives
@@ -207,7 +209,8 @@ group "REALITY link parsing"
 # A REALITY-only client is configured from nothing but this link, so whatever
 # a server writes must come back out intact -- and anything else must not get
 # as far as the sing-box config or the download URL.
-eval "$(sed -n '/^reality_ok()/,/^}/p;/^parse_reality_url()/,/^}/p' "$REPO/client/linux/install.sh")"
+# shellcheck source=../common/reality-link.sh
+source "$REPO/common/reality-link.sh"
 if parse_reality_url "$CU"; then t_pass "parses the Linux server's own link"
 else t_fail "parses the Linux server's own link" "$REALITY_ERR"; fi
 eq "uuid survives"   "${R_UUID:-}" "$T_UUID_ALPHA"
@@ -237,6 +240,11 @@ fails "refuses a TLS link" parse_reality_url \
 fails "refuses a WebSocket link" parse_reality_url \
   "vless://$T_UUID_BETA@vpn.example.org:443?type=ws&security=reality&sni=www.example.com&pbk=$T_PUB&path=%2Fvpn"
 fails "refuses a non-vless link"   parse_reality_url "https://vpn.example.org/"
+# bash 3.2 -- the bash on a Mac -- calls an empty array unbound under set -u,
+# which would abort the installer on a link with no query instead of refusing it.
+eq "refuses a link with no query, without aborting" \
+  "$( (parse_reality_url "vless://$T_UUID_BETA@vpn.example.org:443"; echo "$REALITY_ERR") 2>&1)" \
+  "security=none type=tcp is not a REALITY link"
 fails "refuses shell in the host"  parse_reality_url \
   "vless://$T_UUID_BETA@vpn.example.org\$(id):443?security=reality&sni=www.example.com&pbk=$T_PUB"
 fails "refuses a truncated pubkey" parse_reality_url \
@@ -249,7 +257,7 @@ fails "refuses a malformed uuid"   parse_reality_url \
 R_UUID=$T_UUID_ALPHA R_HOST=vpn.example.org R_PORT=443 R_SNI=www.example.com R_PBK=$T_PUB R_SID=""
 R_SBVER=1.12.4; succeeds "accepts a pinned sing-box version"  reality_ok
 R_SBVER="";     succeeds "accepts no pinned version"          reality_ok
-# Read by reality_ok, which is eval'd in above.
+# Read by reality_ok, which is sourced above.
 # shellcheck disable=SC2034
 R_SBVER='1.12.4/../../x'; fails "refuses a version that rewrites the URL" reality_ok
 unset R_UUID R_HOST R_PORT R_SNI R_PBK R_SID R_SBVER
@@ -348,6 +356,106 @@ if command -v jq >/dev/null; then
     else t_fail "modern client config actually starts" "$(timeout 5 sing-box run -c "$TMP/ms.json" 2>&1 | head -1)"; fi
   else t_skip "sing-box validation" "sing-box not installed"; fi
 else t_skip "sing-box client shapes" "jq not installed"; fi
+
+# --------------------------------------------------------- macOS client config
+group "macOS client config"
+if command -v jq >/dev/null; then
+  R_UUID=$T_UUID_ALPHA R_HOST=vpn.example.org R_PORT=8443 R_SNI=www.example.com \
+  R_PBK=$T_PUB R_SID=abcdef0123456789
+  export R_UUID R_HOST R_PORT R_SNI R_PBK R_SID
+  eval "$(sed -n '/^emit_conf()/,/^}/p' "$REPO/client/macos/install.sh")"
+  MC=$(emit_conf 2>/dev/null)
+  if jq -e . >/dev/null 2>&1 <<<"$MC"; then t_pass "emits valid JSON"
+  else t_fail "emits valid JSON"; fi
+  eq "dials the port the link names" \
+     "$(jq -r '.outbounds[]|select(.tag=="proxy")|.server_port' <<<"$MC")" "8443"
+  eq "carries the uuid"   "$(jq -r '.outbounds[]|select(.tag=="proxy")|.uuid' <<<"$MC")" "$T_UUID_ALPHA"
+  eq "carries the pubkey" "$(jq -r '.outbounds[]|select(.tag=="proxy")|.tls.reality.public_key' <<<"$MC")" "$T_PUB"
+  eq "remote resolver is TCP through the proxy" \
+     "$(jq -r '.dns.servers[]|select(.tag=="remote")|"\(.type) \(.detour)"' <<<"$MC")" "tcp proxy"
+  # DNS-over-HTTPS to a public resolver is the first thing a DNS-filtering
+  # network blocks, so the server is found the way the network itself allows.
+  eq "finds the server through the system resolver" \
+     "$(jq -r '.route.default_domain_resolver as $s | .dns.servers[]|select(.tag==$s)|.type' <<<"$MC")" "local"
+  # sing-box routes IPv6 into a tun only when the tun has an IPv6 address, and
+  # without that a dual-stack network carries IPv6 straight past the tunnel.
+  eq "tun takes an IPv6 address" \
+     "$(jq -r '[.inbounds[0].address[]|select(contains(":"))]|length' <<<"$MC")" "1"
+  eq "and IPv6 is refused rather than proxied" \
+     "$(jq -r '.route.rules[]|select(.ip_version==6)|.action' <<<"$MC")" "reject"
+  if command -v sing-box >/dev/null; then
+    echo "$MC" >"$TMP/mac.json"
+    succeeds "sing-box accepts the macOS client config" sing-box check -c "$TMP/mac.json"
+    jq '.inbounds=[{"type":"socks","tag":"s","listen":"127.0.0.1","listen_port":11098}]' \
+      "$TMP/mac.json" >"$TMP/macs.json"
+    if [[ -z $(timeout 5 sing-box run -c "$TMP/macs.json" 2>&1 | head -2) ]]; then
+      t_pass "macOS client config actually starts"
+    else t_fail "macOS client config actually starts" "$(timeout 5 sing-box run -c "$TMP/macs.json" 2>&1 | head -1)"; fi
+  else t_skip "sing-box validation of the macOS config" "sing-box not installed"; fi
+else t_skip "macOS client config" "jq not installed"; fi
+
+# ------------------------------------------------------------- macOS DNS pin
+group "macOS DNS pin"
+# 'yanvpn up' rewrites every network service's DNS, so a wrong restore either
+# strands the Mac on a resolver that worked only through a tunnel now gone, or
+# quietly throws away a setting the user chose.
+NS="$TMP/ns"; mkdir -p "$NS"
+ns()     { cat "$NS/${1//\//_}"; }
+ns_set() { printf '%s' "$2" >"$NS/${1//\//_}"; }
+# networksetup, over one file per service holding its servers or "Empty".
+networksetup() {
+  case $1 in
+    -listallnetworkservices)
+      printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nUSB 10/100 LAN\n*Bluetooth PAN\n' ;;
+    -getdnsservers)
+      if [[ $(ns "$2") == Empty ]]; then printf "There aren't any DNS Servers set on %s.\n" "$2"
+      else ns "$2" | tr ' ' '\n'; fi ;;
+    -setdnsservers)
+      local svc=$2; shift 2; ns_set "$svc" "$*" ;;
+  esac
+}
+flush_dns() { :; }
+# Read by pin_dns, which is eval'd in below.
+# shellcheck disable=SC2034
+STATE_DIR="$TMP/dnsstate"
+DNS_SAVED="$TMP/dnsstate/dns.saved"; DNS_PIN=1.1.1.1
+eval "$(sed -n '/^services()/p;/^dns_of()/p;/^recorded()/p;/^pin_dns()/,/^}/p;/^unpin_dns()/,/^}/p' \
+          "$REPO/client/macos/yanvpn")"
+ns_set Wi-Fi Empty; ns_set "USB 10/100 LAN" "192.168.1.53 192.168.1.54"; ns_set "Bluetooth PAN" Empty
+pin_dns
+eq "points a service into the tunnel"   "$(ns Wi-Fi)" "$DNS_PIN"
+eq "points every enabled service there" "$(ns "USB 10/100 LAN")" "$DNS_PIN"
+eq "leaves a disabled service alone"    "$(ns "Bluetooth PAN")" "Empty"
+# Pinning again, as after a crash, must not record the pin as the original.
+pin_dns
+unpin_dns
+eq "gives DHCP back where DHCP was"     "$(ns Wi-Fi)" "Empty"
+eq "restores servers set by hand"       "$(ns "USB 10/100 LAN")" "192.168.1.53 192.168.1.54"
+fails "forgets the saved settings once restored" test -e "$DNS_SAVED"
+pin_dns; ns_set Wi-Fi 203.0.113.53; unpin_dns
+eq "keeps a change made while connected" "$(ns Wi-Fi)" "203.0.113.53"
+ns_set Wi-Fi "$DNS_PIN"; pin_dns; unpin_dns
+eq "keeps a pin that was the setting before" "$(ns Wi-Fi)" "$DNS_PIN"
+succeeds "restoring with nothing saved is fine" unpin_dns
+unset -f networksetup flush_dns ns ns_set
+
+group "macOS tunnel detection"
+# sing-box picks its own utunN, so the tunnel is found by its address -- and a
+# tun that merely exists is not one the internet is routed into.
+ifconfig() {
+  printf 'lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\n'
+  printf 'utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n\tinet6 fe80::1%%utun3 prefixlen 64\n'
+  printf 'utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n'
+}
+route() { printf '   route to: 1.1.1.1\n  interface: %s\n' "$FAKE_ROUTE_IF"; }
+# Read by tun_if, which is eval'd in below.
+# shellcheck disable=SC2034
+TUN_ADDR=172.19.0.1
+eval "$(sed -n '/^tun_if()/,/^}/p;/^tunnel_routed()/,/^}/p' "$REPO/client/macos/yanvpn")"
+eq "finds the tun by its address" "$(tun_if)" "utun4"
+FAKE_ROUTE_IF=utun4; succeeds "routed once the internet goes into it" tunnel_routed
+FAKE_ROUTE_IF=en0;   fails    "not routed while traffic still leaves by Wi-Fi" tunnel_routed
+unset -f ifconfig route
 
 # ------------------------------------------------------------- client helpers
 group "Client port selection"

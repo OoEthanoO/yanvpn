@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# yanvpn — macOS client. REALITY only.
+#
+#   yanvpn up        connect, and send every DNS lookup through the tunnel
+#   yanvpn down      disconnect, and give DNS back to the network
+#   yanvpn status    what's connected and where traffic exits
+#
+# Written for /bin/bash 3.2, the bash a stock Mac runs under sudo.
+
+set -uo pipefail
+
+BOLD=$'\e[1m'; RED=$'\e[31m'; GRN=$'\e[32m'; YEL=$'\e[33m'; DIM=$'\e[2m'; RST=$'\e[0m'
+ok()   { printf '  %s✓%s %s\n' "$GRN" "$RST" "$*"; }
+bad()  { printf '  %s✗%s %s\n' "$RED" "$RST" "$*"; }
+warn() { printf '  %s!%s %s\n' "$YEL" "$RST" "$*"; }
+info() { printf '  %s·%s %s\n' "$DIM" "$RST" "$*"; }
+die()  { printf '%s✗ %s%s\n' "$RED" "$*" "$RST" >&2; exit 1; }
+
+SB=/usr/local/bin/sing-box
+CONF_DIR=/usr/local/etc/yanvpn
+SB_CONF=$CONF_DIR/sing-box.json
+LABEL=com.yanvpn.sing-box
+PLIST=$CONF_DIR/$LABEL.plist
+LOG=/var/log/yanvpn.log
+STATE_DIR=/var/db/yanvpn
+# One line per network service: its name, a tab, and the DNS servers it had
+# before 'up' (empty when it was using whatever DHCP handed out).
+DNS_SAVED=$STATE_DIR/dns.saved
+TUN_ADDR=172.19.0.1
+# Where every service's DNS points while connected. sing-box hijacks DNS sent
+# anywhere it routes, so any public address would do; this one is chosen for
+# when the tunnel dies with the pin still in place -- after a crash or a reboot
+# -- because names keep resolving, where the tunnel's own resolver address
+# would leave the Mac with no DNS at all.
+DNS_PIN=1.1.1.1
+
+need_root() { [[ $EUID -eq 0 ]] || die "Run as root:  sudo yanvpn $*"; }
+
+# A Windows server in Dual mode puts REALITY on 8443, so never assume 443.
+reality_port() { jq -r '.outbounds[] | select(.tag=="proxy") | .server_port' "$SB_CONF" 2>/dev/null || echo 443; }
+
+sb_is_up()   { pgrep -f "^${SB} run -c ${SB_CONF}\$" >/dev/null 2>&1; }
+job_loaded() { launchctl print "system/$LABEL" >/dev/null 2>&1; }
+# sing-box picks its own utunN; it is the one holding the tunnel's address.
+tun_if() {
+  ifconfig 2>/dev/null | awk -v a="$TUN_ADDR" \
+    '/^[a-z]/ { i = $1; sub(/:$/, "", i) } $1 == "inet" && $2 == a { print i; exit }'
+}
+# Whether the internet is really being routed into sing-box, as opposed to the
+# process merely running.
+tunnel_routed() {
+  local i; i=$(tun_if)
+  [[ -n $i && $(route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2}') == "$i" ]]
+}
+
+public_ip() { curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null; }
+# The resolver macOS uses for everything not matched by a more specific domain.
+system_resolver() { scutil --dns 2>/dev/null | awk '/^resolver #1/{f=1} f && /nameserver\[0\]/{print $3; exit}'; }
+
+# ------------------------------------------------------------------------ DNS
+# sing-box routes every public range into its tun but leaves the LAN alone,
+# and the resolver DHCP hands out -- usually the router -- lives on the LAN, so
+# it would go on answering every lookup the tunnel was meant to carry. Pointing
+# each service at a public address puts DNS inside the routed ranges, where
+# sing-box hijacks it into the tunnel. Networksetup, not a runtime-only scutil
+# key, because DHCP rewrites those on every lease renewal.
+
+# Every enabled network service, one per line. Names can contain spaces.
+services() { networksetup -listallnetworkservices 2>/dev/null | sed 1d | grep -v '^\*'; }
+# A service's manually set DNS servers, space-separated; empty means DHCP's.
+dns_of()   { networksetup -getdnsservers "$1" 2>/dev/null | grep -E '^[0-9A-Fa-f.:]+$' | tr '\n' ' ' | sed 's/ $//'; }
+recorded() { cut -f1 "$DNS_SAVED" 2>/dev/null | grep -Fxq -- "$1"; }
+flush_dns() { dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null; return 0; }
+
+pin_dns() {
+  install -d -m 700 "$STATE_DIR"
+  touch "$DNS_SAVED"
+  local svc cur
+  while IFS= read -r svc; do
+    # Recorded once per service and kept until 'down' restores it, so pinning
+    # again after a crash cannot save the pin itself as the thing to go back to.
+    if ! recorded "$svc"; then
+      cur=$(dns_of "$svc")
+      # Already on the pin: the user's own choice, or ours with the record lost.
+      # Leaving it unrecorded keeps it as it is, which is right either way.
+      [[ $cur == "$DNS_PIN" ]] || printf '%s\t%s\n' "$svc" "$cur" >>"$DNS_SAVED"
+    fi
+    networksetup -setdnsservers "$svc" "$DNS_PIN" >/dev/null 2>&1
+  done < <(services)
+  flush_dns
+}
+
+unpin_dns() {
+  [[ -r $DNS_SAVED ]] || return 0
+  local svc saved
+  local -a servers
+  while IFS=$'\t' read -r svc saved; do
+    [[ -n $svc ]] || continue
+    # A service re-pointed while connected keeps the new choice.
+    [[ $(dns_of "$svc") == "$DNS_PIN" ]] || continue
+    if [[ -n $saved ]]; then
+      read -ra servers <<<"$saved"
+      networksetup -setdnsservers "$svc" "${servers[@]}" >/dev/null 2>&1
+    else
+      networksetup -setdnsservers "$svc" Empty >/dev/null 2>&1
+    fi
+  done <"$DNS_SAVED"
+  rm -f "$DNS_SAVED"
+  flush_dns
+}
+
+# ----------------------------------------------------------------- REALITY try
+_try_reality() {
+  # A job left loaded by a crash or a failed attempt makes bootstrap refuse to
+  # load it again, which would read as the network blocking us.
+  launchctl bootout "system/$LABEL" >/dev/null 2>&1
+  pin_dns
+  if ! launchctl bootstrap system "$PLIST" >/dev/null 2>&1; then
+    unpin_dns
+    return 1
+  fi
+  # Bound by wall clock, not iteration count: when the tunnel is down each curl
+  # burns its full timeout.
+  local deadline=$(( SECONDS + 20 ))
+  while (( SECONDS < deadline )); do
+    # Routing first: until the tun is up this fetch would go straight out of
+    # Wi-Fi and succeed, reporting a tunnel that does not exist. Once it is,
+    # success means DNS and traffic both went through the tunnel.
+    if tunnel_routed && curl -4 -fsS --max-time 4 -o /dev/null https://api.ipify.org 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  launchctl bootout "system/$LABEL" >/dev/null 2>&1
+  unpin_dns
+  return 1
+}
+
+# --------------------------------------------------------------------- up/down
+cmd_up() {
+  need_root up
+  [[ -r $SB_CONF && -r $PLIST ]] || die "Not installed. Run:  sudo ./client/macos/install.sh"
+  if sb_is_up && tunnel_routed; then
+    # Idempotent, and catches a service that appeared since connecting.
+    pin_dns
+    ok "Already connected."; cmd_status; return 0
+  fi
+
+  printf '%s==>%s VLESS + REALITY (TCP %s)\n' "$BOLD" "$RST" "$(reality_port)"
+  printf '    connecting  '
+  if _try_reality; then
+    printf '%s✓%s\n\n' "$GRN" "$RST"
+    ok "Connected over REALITY."; cmd_status; return 0
+  fi
+  printf '%s✗%s\n' "$RED" "$RST"
+
+  echo; bad "REALITY did not get through."
+  if [[ -s $LOG ]]; then
+    grep -iE 'fatal|error' "$LOG" | tail -2 | sed -E 's/^.*(FATAL|ERROR)[^]]*\] */      /'
+  fi
+  info "Before blaming this network, prove the server is alive: connect from a"
+  info "phone hotspot. If that fails too, the problem is at home — the TCP $(reality_port)"
+  info "port forward, a changed IP, or the server's clock: REALITY does a real TLS 1.3"
+  info "handshake, and clock skew breaks it in a way that looks like censorship."
+  return 1
+}
+
+cmd_down() {
+  need_root down
+  local was=no
+  { sb_is_up || job_loaded || [[ -s $DNS_SAVED ]]; } && was=yes
+  launchctl bootout "system/$LABEL" >/dev/null 2>&1
+  unpin_dns
+  if [[ $was == yes ]]; then ok "Disconnected."; else ok "Not connected."; fi
+}
+
+cmd_status() {
+  if ! sb_is_up; then
+    printf '  %sdisconnected%s\n' "$DIM" "$RST"
+    if [[ -s $DNS_SAVED ]]; then
+      warn "DNS is still pointed at ${DNS_PIN} from the last connection; 'sudo yanvpn down' gives it back."
+    elif job_loaded; then
+      warn "sing-box keeps exiting — see ${LOG}"
+    fi
+    return 0
+  fi
+  local port="" ip resolver
+  # The config is root-only, and a guessed port would point at the wrong forward.
+  [[ -r $SB_CONF ]] && port=" $(reality_port)"
+  if tunnel_routed; then
+    ok "REALITY up — TCP${port} via $(tun_if), masked as HTTPS"
+  else
+    warn "sing-box is running, but nothing is routed into its tunnel."
+  fi
+  resolver=$(system_resolver)
+  if [[ $resolver == "$DNS_PIN" ]]; then
+    ok "DNS goes through the tunnel"
+  else
+    warn "DNS is going to ${resolver:-nothing} outside the tunnel; 'sudo yanvpn up' re-points it."
+  fi
+  ip=$(public_ip)
+  if [[ -n ${ip:-} ]]; then
+    ok "Traffic exits from ${BOLD}${ip}${RST} (should be your home IP)"
+  else
+    warn "Tunnel is up but no traffic is getting out."
+  fi
+}
+
+case ${1:-status} in
+  up|connect)      shift; cmd_up "$@" ;;
+  down|disconnect) shift; cmd_down "$@" ;;
+  status)          shift; cmd_status "$@" ;;
+  *)               sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
