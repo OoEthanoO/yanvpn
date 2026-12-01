@@ -237,7 +237,7 @@ function Get-RealityUrl([object] $Config, [object] $Client) {
     "vless://$($Client.RealityUuid)@$($Config.Endpoint):$($Config.Reality.Port)?type=tcp&security=reality&encryption=none&flow=xtls-rprx-vision&sni=$($Config.Reality.Sni)&fp=chrome&pbk=$($Config.Reality.PublicKey)&sid=$($Config.Reality.ShortId)#$fragment"
 }
 
-function Get-RealityClientConfig([object] $Config, [object] $Client) {
+function Get-RealityClientConfig([object] $Config, [object] $Client, [string] $HomeLan = '') {
     if ($Config.Reality.Mode -eq 'CaddyWebSocket') {
         $proxyOutbound = [ordered]@{
             type = 'vless'; tag = 'proxy'; server = $Config.Endpoint
@@ -275,10 +275,13 @@ function Get-RealityClientConfig([object] $Config, [object] $Client) {
         })
         outbounds = @($proxyOutbound, [ordered]@{ type = 'direct'; tag = 'direct' })
         route = [ordered]@{
+            # The home LAN goes through the tunnel; every other private address stays local. At home the LAN is
+            # directly connected, so its traffic never reaches the tun. TCP only: Vision carries nothing else.
             rules = @(
                 [ordered]@{ action = 'sniff' },
                 [ordered]@{ protocol = 'dns'; action = 'hijack-dns' },
-                [ordered]@{ network = 'udp'; port = 443; action = 'reject' },
+                [ordered]@{ network = 'udp'; port = 443; action = 'reject' }
+            ) + @(if ($HomeLan) { [ordered]@{ ip_cidr = @($HomeLan); network = 'tcp'; outbound = 'proxy' } }) + @(
                 [ordered]@{ ip_is_private = $true; outbound = 'direct' }
             )
             final = 'proxy'; auto_detect_interface = $true; default_domain_resolver = 'local'
@@ -286,19 +289,35 @@ function Get-RealityClientConfig([object] $Config, [object] $Client) {
     }
 }
 
+# The server's LAN ("192.168.1.0/24"), which clients reach through the tunnel while they're away from home: the
+# private on-link prefix of the interface holding the default route, or $null.
+function Get-HomeLanPrefix {
+    $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+        Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
+    if (-not $route) { return $null }
+    Get-NetRoute -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue |
+        Where-Object { $_.NextHop -eq '0.0.0.0' -and $_.DestinationPrefix -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)[0-9.]+/([89]|[12][0-9]|30)$' } |
+        Sort-Object { [int] ($_.DestinationPrefix -split '/')[1] } | Select-Object -First 1 -ExpandProperty DestinationPrefix
+}
+
 function Write-ClientFiles([object] $Config, [object] $Client) {
     $dir = Join-Path $script:YanVpnClientsPath $Client.Name
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $homeLan = Get-HomeLanPrefix
     [IO.File]::WriteAllText((Join-Path $dir 'wg.conf'), (Get-WireGuardClientConfig $Config $Client).TrimStart(), [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $dir 'awg.conf'), (Get-AmneziaClientConfig $Config $Client).TrimStart(), [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $dir 'reality.url'), (Get-RealityUrl $Config $Client) + [Environment]::NewLine, [Text.Encoding]::ASCII)
-    Write-YanVpnJson (Join-Path $dir 'reality.json') (Get-RealityClientConfig $Config $Client)
+    Write-YanVpnJson (Join-Path $dir 'reality.json') (Get-RealityClientConfig $Config $Client $homeLan)
     Write-YanVpnJson (Join-Path $dir 'transports.json') ([ordered]@{
         WireGuard = Test-TransportEnabled $Config 'WireGuard'
         AmneziaWG = Test-TransportEnabled $Config 'AmneziaWG'
         Reality = $true
     })
     [IO.File]::WriteAllText((Join-Path $dir 'sing-box-version.txt'), [string] $Config.Reality.SingBoxVersion, [Text.Encoding]::ASCII)
+    # For the Linux and Mac clients, which build their own sing-box config.
+    $lanPath = Join-Path $dir 'home-lan.txt'
+    if ($homeLan) { [IO.File]::WriteAllText($lanPath, $homeLan + [Environment]::NewLine, [Text.Encoding]::ASCII) }
+    elseif (Test-Path -LiteralPath $lanPath) { Remove-Item -LiteralPath $lanPath -Force }
 }
 
 function Install-TunnelService([string] $Program, [string] $TunnelName, [string] $ConfigPath, [string] $ServicePrefix) {

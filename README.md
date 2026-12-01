@@ -234,19 +234,21 @@ The prompt hides what you paste, and the installer refuses the link as an
 argument: it is a credential, and sudo logs its command line. A client
 directory copied from either server works too (`--reality-only laptop/`).
 `yanvpn up` then dials REALITY alone, and its messages name the port it really
-uses — 8443, against a Windows server in Dual mode.
+uses — 8443, against a Windows server in Dual mode. A pasted link doesn't say
+what the home LAN is, so add `--home-lan` to reach it ([below](#reaching-the-home-lan)).
 
 #### REALITY only, on a Mac
 
 A Mac gets REALITY and nothing else. Its installer takes the same link, pasted
-when asked, or a directory holding the client's `reality.url` and
-`sing-box-version.txt`, which also pins the server's sing-box build. From a
-Windows server those two files are all the Mac needs. Keep them under
-`.client-secrets/`, which git ignores:
+when asked, or a directory holding the client's `reality.url`,
+`sing-box-version.txt` (which pins the server's sing-box build) and
+`home-lan.txt` (the [home LAN](#reaching-the-home-lan)). From a Windows server
+those three files are all the Mac needs. Keep them under `.client-secrets/`,
+which git ignores:
 
 ```bash
 mkdir -m 700 -p .client-secrets/mac
-for f in reality.url sing-box-version.txt; do
+for f in reality.url sing-box-version.txt home-lan.txt; do
   scp "you@your-server:C:/ProgramData/yanvpn/clients/mac/$f" .client-secrets/mac/
 done
 sudo ./client/macos/install.sh .client-secrets/mac
@@ -268,6 +270,49 @@ first, and one that answered plain DNS to anyone still reset every DoH
 connection, so the server could never be found. If the Mac restarts while
 connected, DNS stays on 1.1.1.1 — which still resolves, just outside the
 tunnel — until `sudo yanvpn down`.
+
+#### Reaching the home LAN
+
+REALITY keeps private addresses on whatever network you're on: in a café,
+192.168.x.x is the café's. The exception is the server's own LAN, which both
+servers write to `home-lan.txt` in each client directory. The Mac and Linux
+clients send it through the tunnel, so `ssh` to a machine at home works from
+anywhere (TCP only: Vision carries nothing else). At home that LAN is directly
+connected, and a connected route is more specific than any route sing-box adds,
+so traffic there never touches the tunnel. A Windows laptop gets the same rule
+in the server's `reality.json`; WireGuard and AmneziaWG carry every address
+already.
+
+Given only a link, or a client directory from before `home-lan.txt`, name the
+LAN yourself:
+
+```bash
+sudo ./client/macos/install.sh --home-lan 192.168.1.0/24 .client-secrets/mac
+```
+
+#### At home
+
+Don't leave the tunnel up at home. The server is in the house, so from inside
+the only way to it is out to the house's public address and back in through
+the router (hairpin NAT), and everything it carries then leaves through the
+router a second time. A Nokia gateway did not survive that. Within half a
+minute of a connected client coming home, its Wi-Fi went down for the whole
+house, came back a minute or two later, and often went down a second time. A
+short test through the hairpin is fine; a tunnel left running is not.
+
+The Mac client stays off the tunnel by itself when it knows the home LAN
+(`home-lan.txt` or `--home-lan`): while the Mac's own address is on that LAN,
+sing-box sends everything straight out, DNS included, and `yanvpn status` says
+so. It needs sing-box 1.13 or later, and it takes any other network with the
+same numbering for home. Every other client has to be switched off before it
+gets home:
+
+- **WireGuard and AmneziaWG on iOS**: On-Demand, with the home network under
+  Excluded SSIDs ([ios/README.md](ios/README.md)).
+- **A REALITY app on iOS**: sing-box MT stays off by itself with the profile
+  `ios/sing-box-profile.sh` writes ([ios/README.md](ios/README.md)). Streisand
+  documents no such rule, so switch it off by hand.
+- **A Linux or Windows laptop**: `yanvpn down`.
 
 ### 5. Pin down a stable address
 
@@ -397,7 +442,9 @@ cellular hotspot. If that fails too, the problem is at home.
 **Testing from inside your own house depends on hairpin NAT** — whether your
 router will route a packet addressed to your own public IP back to a machine on
 the same LAN. Support varies: some routers do it for TCP only, some for both,
-some not at all. The Nokia Beacon this was built against does both.
+some not at all. The Nokia Beacon this was built against does both, long
+enough for a test: a tunnel left running through it brought the Wi-Fi down
+([At home](#at-home)).
 
 **Beware how you test this.** Hairpin NAT normally rewrites the *source* address
 as well as the destination, usually to the router's own LAN address — otherwise
@@ -494,6 +541,7 @@ client/macos/
   yanvpn              up / down / status, with DNS sent through the tunnel
 client/windows/       native Windows installer and fallback CLI (no WSL)
 ios/README.md         which app per transport
+ios/sing-box-profile.sh  a sing-box MT profile that tunnels nothing at home
 ```
 
 ### A note on AmneziaWG packaging

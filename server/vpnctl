@@ -90,15 +90,17 @@ EOF
 }
 
 write_client_files() {
-  local d=$CLIENTS/$CL_NAME
+  local d=$CLIENTS/$CL_NAME lan
   install -d -m 700 "$d"
   gen_wg_conf >"$d/wg.conf"
   if have_awg; then gen_awg_conf >"$d/awg.conf"; else rm -f "$d/awg.conf"; fi
   if have_reality; then
     gen_reality_url >"$d/reality.url"
     gen_reality_env >"$d/reality.env"
+    lan=$(home_lan)
+    if [[ -n $lan ]]; then echo "$lan" >"$d/home-lan.txt"; else rm -f "$d/home-lan.txt"; fi
   else
-    rm -f "$d/reality.url" "$d/reality.env"
+    rm -f "$d/reality.url" "$d/reality.env" "$d/home-lan.txt"
   fi
   chmod 600 "$d"/* 2>/dev/null || true
 }

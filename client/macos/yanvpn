@@ -53,6 +53,32 @@ tunnel_routed() {
   [[ -n $i && $(route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2}') == "$i" ]]
 }
 
+# The LAN the config treats as home, where sing-box sends everything straight
+# out instead of through the tunnel. Empty when the config has no such rule, or
+# can't be read (it is root-only).
+home_lan() {
+  jq -r '[.route.rules[] | .default_interface_address // empty | .[]][0] // empty' "$SB_CONF" 2>/dev/null
+}
+# Whether an IPv4 address is inside a prefix such as 192.168.1.0/24.
+in_prefix() {
+  local IFS=. bits=${2#*/} a b
+  local -a ip net
+  read -ra ip <<<"$1"; read -ra net <<<"${2%/*}"
+  a=$(( (ip[0] << 24) | (ip[1] << 16) | (ip[2] << 8) | ip[3] ))
+  b=$(( (net[0] << 24) | (net[1] << 16) | (net[2] << 8) | net[3] ))
+  (( (a >> (32 - bits)) == (b >> (32 - bits)) ))
+}
+# Whether this Mac is on the home LAN right now, going by its own addresses.
+at_home() {
+  local lan a
+  lan=$(home_lan); [[ -n $lan ]] || return 1
+  while read -r a; do
+    [[ $a == 127.* || $a == "$TUN_ADDR" ]] && continue
+    in_prefix "$a" "$lan" && return 0
+  done < <(ifconfig 2>/dev/null | awk '$1 == "inet" { print $2 }')
+  return 1
+}
+
 public_ip() { curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null; }
 # The resolver macOS uses for everything not matched by a more specific domain.
 system_resolver() { scutil --dns 2>/dev/null | awk '/^resolver #1/{f=1} f && /nameserver\[0\]/{print $3; exit}'; }
@@ -193,7 +219,11 @@ cmd_status() {
     warn "sing-box is running, but nothing is routed into its tunnel."
   fi
   resolver=$(system_resolver)
-  if [[ $resolver == "$DNS_PIN" ]]; then
+  if at_home; then
+    # The server is in this house, and reaching it from inside means a round
+    # trip through the router that a router may not survive.
+    ok "At home on $(home_lan): nothing is tunnelled, traffic and DNS go straight out"
+  elif [[ $resolver == "$DNS_PIN" ]]; then
     ok "DNS goes through the tunnel"
   else
     warn "DNS is going to ${resolver:-nothing} outside the tunnel; 'sudo yanvpn up' re-points it."

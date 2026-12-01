@@ -98,6 +98,14 @@ next_host_octet() {
 have_awg()     { [[ -n ${AWG_PRIV:-} ]]; }
 have_reality() { [[ -n ${REALITY_PRIV:-} ]]; }
 
+# The server's LAN ("192.168.1.0/24"), written to each client directory so a
+# client can reach it through REALITY while away from home. Only a private
+# prefix: a server holding a public address has no LAN to carry.
+home_lan() {
+  ip -4 route show dev "${WAN_IF:-}" proto kernel scope link 2>/dev/null \
+    | awk '/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)[0-9.]+\// { print $1; exit }' || true
+}
+
 # --------------------------------------------------------------- iptables bits
 # Build PostUp/PostDown lines that redirect alternate UDP ports to a real
 # listener, plus the NAT/forwarding rules the tunnel needs.

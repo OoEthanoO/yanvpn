@@ -34,6 +34,8 @@ try {
     Write-YanVpnJson (Join-Path $script:YanVpnClientsPath 'phone\meta.json') $client
     $loadedConfig = Read-YanVpnConfig
     $loadedClient = @(Get-ClientRecords)[0]
+    # The test machine's own network is no business of the generator tests.
+    function Get-HomeLanPrefix { '192.168.50.0/24' }
     Write-ClientFiles $loadedConfig $loadedClient
 
     $wgClient = Get-Content -Raw -LiteralPath (Join-Path $script:YanVpnClientsPath 'phone\wg.conf')
@@ -41,6 +43,15 @@ try {
     $realityUrl = Get-Content -Raw -LiteralPath (Join-Path $script:YanVpnClientsPath 'phone\reality.url')
     $realityJson = Get-Content -Raw -LiteralPath (Join-Path $script:YanVpnClientsPath 'phone\reality.json') | ConvertFrom-Json
     $transports = Get-Content -Raw -LiteralPath (Join-Path $script:YanVpnClientsPath 'phone\transports.json') | ConvertFrom-Json
+    $homeLanFile = (Get-Content -Raw -LiteralPath (Join-Path $script:YanVpnClientsPath 'phone\home-lan.txt')).Trim()
+    $rules = @($realityJson.route.rules)
+    $lanAt = -1; $privateAt = -1
+    for ($i = 0; $i -lt $rules.Count; $i++) {
+        $names = @($rules[$i].PSObject.Properties.Name)
+        if ($names -contains 'ip_cidr' -and $lanAt -lt 0) { $lanAt = $i }
+        if ($names -contains 'ip_is_private' -and $privateAt -lt 0) { $privateAt = $i }
+    }
+    $noLan = Get-RealityClientConfig $loadedConfig $loadedClient
     $wgServer = Get-WireGuardServerConfig $loadedConfig
     $awgServer = Get-AmneziaServerConfig $loadedConfig
     $realityServer = Get-RealityServerConfig $loadedConfig
@@ -56,6 +67,10 @@ try {
         'REALITY server user' = $realityServer.inbounds[0].users[0].uuid -eq $client.RealityUuid
         'Transport manifest' = $transports.WireGuard -and $transports.AmneziaWG -and $transports.Reality
         'IPv6 leak prevention' = $wgClient.Contains('0.0.0.0/0, ::/0') -and $awgClient.Contains('0.0.0.0/0, ::/0')
+        'Home LAN file' = $homeLanFile -eq '192.168.50.0/24'
+        'Home LAN through the tunnel' = $lanAt -ge 0 -and $lanAt -lt $privateAt -and $rules[$lanAt].outbound -eq 'proxy' -and
+            @($rules[$lanAt].ip_cidr)[0] -eq '192.168.50.0/24' -and $rules[$lanAt].network -eq 'tcp'
+        'No home LAN, no rule' = @($noLan.route.rules | Where-Object { $_.Contains('ip_cidr') }).Count -eq 0
     }
 
     $failed = @($checks.GetEnumerator() | Where-Object { -not $_.Value })

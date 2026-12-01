@@ -5,10 +5,16 @@
 #   sudo ./install.sh                # paste the vless:// link when asked
 #   sudo ./install.sh mac/           # or take it from a client directory
 #   sudo ./install.sh reality.url    # or from the link file alone
+#   sudo ./install.sh --home-lan 192.168.1.0/24 mac/   # naming the home LAN
 #
 # The link is what 'vpnctl show <client> reality' prints on either server. A
 # client directory also carries the server's sing-box version, so both ends run
-# the same build; given only the link, this installs the latest release.
+# the same build; given only the link, this installs the latest release. It
+# carries the server's LAN too (home-lan.txt), which the Mac then reaches
+# through the tunnel while it's away from home; --home-lan names it otherwise.
+# On that LAN itself the Mac tunnels nothing: the server is only reachable from
+# inside the house by a round trip through the router, which a router may not
+# survive (see with_home_lan).
 #
 # Written for /bin/bash 3.2, the bash a stock Mac runs under sudo.
 
@@ -36,9 +42,22 @@ LOG=/var/log/yanvpn.log
 # address purely so that IPv6 is routed into it and refused, rather than
 # leaking past an IPv4 tunnel on a dual-stack network.
 #
-# Unchanged from Linux: the remote resolver must be TCP, because
-# xtls-rprx-vision cannot relay UDP -- and QUIC, which is UDP too, is rejected
-# so browsers fall back to TCP at once instead of stalling first.
+# The tun's IPv6 address sits in the Teredo prefix (2001:0::/32) on purpose
+# (2026-11-27). The home server has no IPv6, so IPv6 is routed in only to be
+# refused. Chrome decides whether IPv6 exists by the source address it would
+# use: link-local and Teredo count as "no IPv6", anything else (the old
+# fdfe:... address included) as "yes". With "yes" it sent QUIC for claude.ai
+# to the AAAA address, got nothing back and failed the page with
+# ERR_QUIC_PROTOCOL_ERROR instead of trying IPv4.
+#
+# The remote resolver is TCP, as on Linux. Unlike Linux, UDP goes through the
+# tunnel too (changed 2026-11-27): the outbound used to be TCP-only with a rule
+# rejecting QUIC (UDP 443), meant to make browsers fall back to TCP at once.
+# On macOS the rejection never reached the browser: the packets just vanished,
+# and Chrome does not fall back for a site whose DNS HTTPS record advertises
+# h3 (claude.ai does), so it failed with ERR_QUIC_PROTOCOL_ERROR and the
+# Claude in Chrome extension could not sign in or connect. sing-box carries
+# UDP over VLESS to a sing-box server fine, so QUIC now simply works.
 #
 # Also unchanged, deliberately: sing-box finds the server through the system
 # resolver ("local"). It sends those queries itself, bound to the physical
@@ -47,9 +66,18 @@ LOG=/var/log/yanvpn.log
 # and is exactly what a DNS-filtering network blocks: a school network that
 # answered plain DNS to anyone reset every connection to 1.1.1.1:443,
 # cloudflare-dns.com and dns.google, so the server could never be found.
+#
+# Tailscale (added 2026-11-25) runs beside the tunnel. Its own addresses stay
+# out of the tun altogether (route_exclude_address), so traffic to other
+# devices on the tailnet keeps using Tailscale's interface. Tailscale's own
+# packets, WireGuard over UDP among them, go straight out by process: Vision
+# cannot carry UDP, so tunnelled they would only fall back to Tailscale's
+# slower relays, and it already encrypts everything itself.
 emit_conf() {
   jq -n --arg host "$R_HOST" --argjson port "$R_PORT" --arg uuid "$R_UUID" \
-        --arg sni "$R_SNI" --arg pbk "$R_PBK" --arg sid "$R_SID" '
+        --arg sni "$R_SNI" --arg pbk "$R_PBK" --arg sid "$R_SID" \
+        --argjson tailnet '["100.64.0.0/10","fd7a:115c:a1e0::/48"]' \
+        --argjson tsprocs '["IPNExtension","Tailscale","tailscaled"]' '
   {
     log: { level: "warn", timestamp: true },
     dns: {
@@ -61,13 +89,14 @@ emit_conf() {
     },
     inbounds: [{
       type: "tun", tag: "tun-in",
-      address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-      auto_route: true, strict_route: true, stack: "system"
+      address: ["172.19.0.1/30", "2001:0:dcba:9876::1/126"],
+      auto_route: true, strict_route: true, stack: "system",
+      route_exclude_address: $tailnet
     }],
     outbounds: [{
       type: "vless", tag: "proxy",
       server: $host, server_port: $port, uuid: $uuid,
-      flow: "xtls-rprx-vision", network: "tcp",
+      flow: "xtls-rprx-vision",
       tls: {
         enabled: true, server_name: $sni,
         utls: { enabled: true, fingerprint: "chrome" },
@@ -77,15 +106,15 @@ emit_conf() {
     route: {
       rules: [
         { action: "sniff" },
+        { process_name: $tsprocs, outbound: "direct" },
         { protocol: "dns", action: "hijack-dns" },
-        { network: "udp", port: 443, action: "reject" },
         { ip_is_private: true, outbound: "direct" },
         { ip_version: 6, action: "reject" }
       ],
       final: "proxy", auto_detect_interface: true,
       default_domain_resolver: "local"
     }
-  }'
+  }' | with_home_lan
 }
 
 # 'sing-box check' validates schema only; things like "detour to an empty
@@ -116,11 +145,12 @@ sb_error() { sed -E 's/^[^]]*\][[:space:]]*//' | head -1 | cut -c1-160; }
 
 [[ $(uname -s) == Darwin ]] || die "This is the macOS client; on Linux use client/linux/install.sh."
 [[ $EUID -eq 0 ]] || die "Run as root:  sudo $0 $*"
-USAGE="Usage: sudo $0 [<client-directory> | <reality.url>]"
-SRC=""
+USAGE="Usage: sudo $0 [--home-lan <prefix>] [<client-directory> | <reality.url>]"
+SRC=""; LAN=""
 while (( $# )); do
   case $1 in
     --reality-only) ;;    # the only mode there is; accepted to match Linux
+    --home-lan)     (( $# > 1 )) || die "$USAGE"; LAN=$2; shift ;;
     -h|--help)      printf '%s\n' "$USAGE"; exit 0 ;;
     # sudo logs its full command line, so a link given here is already on disk.
     vless://*)      die "Don't pass the link as an argument: sudo logs it. Run with no arguments and paste it when asked." ;;
@@ -156,6 +186,12 @@ elif [[ -d $SRC ]]; then
 else
   die "$SRC not found. Pass the client directory copied from the server, or its reality.url."
 fi
+# The home LAN: named on the command line, or by the server in the directory.
+if [[ -z $LAN && -d $SRC && -r $SRC/home-lan.txt ]]; then
+  LAN=$(head -n1 "$SRC/home-lan.txt" | tr -d '[:space:]')
+fi
+[[ -z $LAN ]] || lan_ok "$LAN" || die "The home LAN must be a private IPv4 prefix like 192.168.1.0/24, not '$LAN'."
+R_LAN=$LAN
 
 say "Installing yanvpn client (REALITY only)"
 # macOS 15 and later ship /usr/bin/jq; everything else here is in the base system.
@@ -190,6 +226,10 @@ ok "sing-box       $("$SB" version | awk 'NR==1{print $3}')"
 
 # -------------------------------------------------------------------- config
 install -d -m 755 "$CONF_DIR"
+# At home nothing is tunnelled (see with_home_lan). That takes knowing the home
+# LAN, and a rule only sing-box 1.13 and later has.
+R_ATHOME=""
+if [[ -n $R_LAN ]] && sb_at_least "$VER" 1 13; then R_ATHOME=1; fi
 # It holds the client's UUID, so it is never readable by anyone else, not even
 # between being written and being validated.
 (umask 077; emit_conf >"$SB_CONF.new") || die "Could not write $SB_CONF."
@@ -203,6 +243,11 @@ if ! err=$(smoke_test "$SB_CONF.new"); then
 fi
 mv "$SB_CONF.new" "$SB_CONF"
 ok "REALITY        $SB_CONF (TCP ${R_PORT} to ${R_HOST})"
+if [[ -n $R_LAN ]]; then ok "home LAN       $R_LAN, through the tunnel while away from home"
+else info "home LAN       none named, so it's out of reach while away (--home-lan)"; fi
+if [[ -n $R_ATHOME ]]; then ok "at home        on $R_LAN nothing is tunnelled: traffic goes straight out"
+elif [[ -n $R_LAN ]]; then warn "at home        sing-box ${VER} can't tell it's there: 'sudo yanvpn down' before you use that Wi-Fi"
+else warn "at home        no home LAN named, so take the tunnel down there: 'sudo yanvpn down'"; fi
 
 # Started on demand by 'yanvpn up', not at boot -- it takes over the routes.
 # Kept out of /Library/LaunchDaemons for exactly that reason: launchd loads

@@ -13,7 +13,11 @@
 #   sudo ./install.sh --reality-only            # paste the vless:// link when asked
 #   sudo ./install.sh --reality-only laptop/    # or take it from a client directory
 #
-# The link is what 'vpnctl show laptop reality' prints on either server.
+# The link is what 'vpnctl show laptop reality' prints on either server. A
+# client directory also names the server's LAN (home-lan.txt), which REALITY
+# then carries through the tunnel while the laptop is away from home;
+# --home-lan 192.168.1.0/24 names it otherwise. WireGuard and AmneziaWG carry
+# every address already.
 
 set -euo pipefail
 
@@ -30,11 +34,12 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/../../common/reality-link.sh"
 
 [[ $EUID -eq 0 ]] || die "Run as root:  sudo $0 $*"
-USAGE="Usage: sudo $0 [--reality-only] [<client-directory> | <reality.url>]"
-ONLY=""; SRC=""
+USAGE="Usage: sudo $0 [--reality-only] [--home-lan <prefix>] [<client-directory> | <reality.url>]"
+ONLY=""; SRC=""; LAN=""
 while (( $# )); do
   case $1 in
     --reality-only) ONLY=reality ;;
+    --home-lan)     (( $# > 1 )) || die "$USAGE"; LAN=$2; shift ;;
     -h|--help)      printf '%s\n' "$USAGE"; exit 0 ;;
     # sudo logs its full command line, so a link given here is already on disk.
     vless://*)      die "Don't pass the link as an argument: sudo logs it. Run with --reality-only and paste it when asked." ;;
@@ -76,6 +81,12 @@ elif [[ -d $SRC ]]; then
 else
   die "$SRC not found. Pass the client directory copied from the server, or its reality.url."
 fi
+# The home LAN: named on the command line, or by the server in the directory.
+if [[ -z $LAN && -d $SRC && -r $SRC/home-lan.txt ]]; then
+  LAN=$(head -n1 "$SRC/home-lan.txt" | tr -d '[:space:]')
+fi
+[[ -z $LAN ]] || lan_ok "$LAN" || die "The home LAN must be a private IPv4 prefix like 192.168.1.0/24, not '$LAN'."
+R_LAN=$LAN
 
 IF=yanvpn
 
@@ -211,7 +222,7 @@ if [[ $HAVE_REALITY == yes ]]; then
         }
       }, { type: "direct", tag: "direct" }] + $extra),
       route: $route
-    }'
+    }' | with_home_lan
   }
 
   # 'sing-box check' validates schema only; things like "detour to an empty
@@ -249,6 +260,8 @@ if [[ $HAVE_REALITY == yes ]]; then
   fi
   chmod 600 /etc/sing-box/yanvpn.json
   ok "REALITY        /etc/sing-box/yanvpn.json (schema: ${picked})"
+  if [[ -n $R_LAN ]]; then ok "home LAN       $R_LAN, through REALITY while away from home"
+  else info "home LAN       none named, so REALITY can't reach it while away (--home-lan)"; fi
 
   # Started on demand by 'yanvpn up', not at boot — it takes the default route.
   cat >/etc/systemd/system/yanvpn-singbox.service <<'EOF'

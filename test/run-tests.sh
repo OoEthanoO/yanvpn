@@ -331,6 +331,17 @@ if command -v jq >/dev/null; then
     if jq -e . >/dev/null 2>&1 <<<"$out"; then t_pass "variant '$v' emits valid JSON"
     else t_fail "variant '$v' emits valid JSON"; fi
   done
+  # The home LAN has to come before the rule that keeps private addresses
+  # local, or that rule takes it first and it never reaches the tunnel.
+  for v in modern typed-action legacy-action legacy-plain; do
+    eq "variant '$v' sends the home LAN through the proxy" \
+       "$(R_LAN=192.168.1.0/24 emit_conf "$v" 2>/dev/null | jq -r '.route.rules | (map(has("ip_cidr")) | index(true)) as $l
+          | (map(has("ip_is_private")) | index(true)) as $p
+          | if $l == null then "none" else "\($l < $p) \(.[$l].outbound) \(.[$l].network) \(.[$l].ip_cidr | join(","))" end')" "true proxy tcp 192.168.1.0/24"
+  done
+  eq "no home LAN, no extra rule" "$(emit_conf modern | jq -r '.route.rules | (map(has("ip_cidr")) | index(true)) as $l
+          | (map(has("ip_is_private")) | index(true)) as $p
+          | if $l == null then "none" else "\($l < $p) \(.[$l].outbound) \(.[$l].network) \(.[$l].ip_cidr | join(","))" end')" "none"
   M=$(emit_conf modern)
   # Vision cannot relay UDP, so a udp resolver behind the proxy fails every
   # lookup. This is the bug that made REALITY appear to hang.
@@ -383,6 +394,41 @@ if command -v jq >/dev/null; then
      "$(jq -r '[.inbounds[0].address[]|select(contains(":"))]|length' <<<"$MC")" "1"
   eq "and IPv6 is refused rather than proxied" \
      "$(jq -r '.route.rules[]|select(.ip_version==6)|.action' <<<"$MC")" "reject"
+  MCL=$(R_LAN=192.168.1.0/24 emit_conf 2>/dev/null)
+  eq "sends the home LAN through the proxy, ahead of the private-address rule" \
+     "$(jq -r '.route.rules | (map(has("ip_cidr")) | index(true)) as $l
+          | (map(has("ip_is_private")) | index(true)) as $p
+          | if $l == null then "none" else "\($l < $p) \(.[$l].outbound) \(.[$l].network) \(.[$l].ip_cidr | join(","))" end' <<<"$MCL")" "true proxy tcp 192.168.1.0/24"
+  eq "no home LAN, no extra rule" "$(jq -r '.route.rules | (map(has("ip_cidr")) | index(true)) as $l
+          | (map(has("ip_is_private")) | index(true)) as $p
+          | if $l == null then "none" else "\($l < $p) \(.[$l].outbound) \(.[$l].network) \(.[$l].ip_cidr | join(","))" end' <<<"$MC")" "none"
+  # At home the server is reachable only by a round trip through the router,
+  # and a Nokia gateway's Wi-Fi went down under it, so there nothing is
+  # tunnelled: a rule right after sniffing sends everything straight out, DNS
+  # included, which means it has to come before the DNS hijack.
+  ATHOME='.route.rules | (map(has("default_interface_address")) | index(true)) as $h
+          | (map(.action == "sniff") | index(true)) as $s
+          | (map(.action == "hijack-dns") | index(true)) as $d
+          | if $h == null then "none" else "\($h == $s + 1) \($h < $d) \(.[$h].outbound) \(.[$h].default_interface_address | join(","))" end'
+  MCH=$(R_LAN=192.168.1.0/24 R_ATHOME=1 emit_conf 2>/dev/null)
+  eq "at home, sends everything straight out, ahead of the DNS hijack" \
+     "$(jq -r "$ATHOME" <<<"$MCH")" "true true direct 192.168.1.0/24"
+  eq "and still reaches the home LAN through the proxy while away" \
+     "$(jq -r '[.route.rules[] | select(has("ip_cidr")) | "\(.outbound) \(.ip_cidr | join(","))"] | join(";")' <<<"$MCH")" "proxy 192.168.1.0/24"
+  eq "no at-home rule for a sing-box too old to have it" "$(jq -r "$ATHOME" <<<"$MCL")" "none"
+  eq "no at-home rule without a home LAN" "$(R_ATHOME=1 emit_conf 2>/dev/null | jq -r "$ATHOME")" "none"
+  # Tailscale beside the tunnel: its addresses never enter the tun, and its own
+  # packets (WireGuard is UDP, which Vision cannot carry) go straight out, ahead
+  # of the DNS hijack so its lookups leave directly too.
+  eq "keeps Tailscale's addresses out of the tun" \
+     "$(jq -r '.inbounds[0].route_exclude_address | join(",")' <<<"$MC")" "100.64.0.0/10,fd7a:115c:a1e0::/48"
+  TSRULE='.route.rules | (map(has("process_name")) | index(true)) as $t
+          | (map(.action == "hijack-dns") | index(true)) as $d
+          | if $t == null then "none" else "\($t < $d) \(.[$t].outbound) \(.[$t].process_name | join(","))" end'
+  eq "sends Tailscale's own traffic straight out, ahead of the DNS hijack" \
+     "$(jq -r "$TSRULE" <<<"$MC")" "true direct IPNExtension,Tailscale,tailscaled"
+  eq "and the at-home rule still comes right after sniffing" \
+     "$(jq -r "$ATHOME" <<<"$MCH")" "true true direct 192.168.1.0/24"
   if command -v sing-box >/dev/null; then
     echo "$MC" >"$TMP/mac.json"
     succeeds "sing-box accepts the macOS client config" sing-box check -c "$TMP/mac.json"
@@ -391,8 +437,124 @@ if command -v jq >/dev/null; then
     if [[ -z $(timeout 5 sing-box run -c "$TMP/macs.json" 2>&1 | head -2) ]]; then
       t_pass "macOS client config actually starts"
     else t_fail "macOS client config actually starts" "$(timeout 5 sing-box run -c "$TMP/macs.json" 2>&1 | head -1)"; fi
+    echo "$MCL" >"$TMP/macl.json"
+    succeeds "sing-box accepts the home-LAN rule" sing-box check -c "$TMP/macl.json"
+    jq '.inbounds=[{"type":"socks","tag":"s","listen":"127.0.0.1","listen_port":11097}]' \
+      "$TMP/macl.json" >"$TMP/macls.json"
+    if [[ -z $(timeout 5 sing-box run -c "$TMP/macls.json" 2>&1 | head -2) ]]; then
+      t_pass "and the config with it starts"
+    else t_fail "and the config with it starts" "$(timeout 5 sing-box run -c "$TMP/macls.json" 2>&1 | head -1)"; fi
+    if sb_at_least "$(sing-box version 2>/dev/null | awk 'NR==1{print $3}')" 1 13; then
+      echo "$MCH" >"$TMP/mach.json"
+      succeeds "sing-box accepts the at-home rule" sing-box check -c "$TMP/mach.json"
+      jq '.inbounds=[{"type":"socks","tag":"s","listen":"127.0.0.1","listen_port":11096}]' \
+        "$TMP/mach.json" >"$TMP/machs.json"
+      if [[ -z $(timeout 5 sing-box run -c "$TMP/machs.json" 2>&1 | head -2) ]]; then
+        t_pass "and the config with it starts too"
+      else t_fail "and the config with it starts too" "$(timeout 5 sing-box run -c "$TMP/machs.json" 2>&1 | head -1)"; fi
+    else t_skip "sing-box validation of the at-home rule" "needs sing-box 1.13 or later"; fi
   else t_skip "sing-box validation of the macOS config" "sing-box not installed"; fi
 else t_skip "macOS client config" "jq not installed"; fi
+
+# ---------------------------------------------------------- iOS sing-box profile
+group "iOS sing-box profile"
+# The profile for sing-box MT is the only iOS REALITY setup that stays off the
+# tunnel at home, where a tunnel left running took the router's Wi-Fi down.
+if command -v jq >/dev/null; then
+  R_UUID=$T_UUID_ALPHA R_HOST=vpn.example.org R_PORT=8443 R_SNI=www.example.com \
+  R_PBK=$T_PUB R_SID=abcdef0123456789
+  export R_UUID R_HOST R_PORT R_SNI R_PBK R_SID
+  eval "$(sed -n '/^emit_ios_conf()/,/^}/p' "$REPO/ios/sing-box-profile.sh")"
+  SSIDS=("Home" "Home 5G")
+  IC=$(R_LAN=192.168.1.0/24 emit_ios_conf 2>/dev/null)
+  if jq -e . >/dev/null 2>&1 <<<"$IC"; then t_pass "emits valid JSON"
+  else t_fail "emits valid JSON"; fi
+  eq "dials the port the link names" \
+     "$(jq -r '.outbounds[]|select(.tag=="proxy")|.server_port' <<<"$IC")" "8443"
+  eq "carries the uuid" "$(jq -r '.outbounds[]|select(.tag=="proxy")|.uuid' <<<"$IC")" "$T_UUID_ALPHA"
+  # The phone's lookups go to an address inside the tunnel that only sing-box
+  # answers, so they have to be hijacked before the home rules let traffic out.
+  eq "the home rules come straight after the DNS hijack" \
+     "$(jq -r '.route.rules | (map(.action == "hijack-dns") | index(true)) as $d
+          | [.[$d + 1], .[$d + 2]] | map("\(.outbound) \(keys - ["outbound"] | join(","))") | join("; ")' <<<"$IC")" \
+     "direct network_interface_address; direct wifi_ssid"
+  eq "one matches the Wi-Fi interface's address against the home LAN" \
+     "$(jq -c '.route.rules[] | select(has("network_interface_address")) | .network_interface_address' <<<"$IC")" \
+     '{"wifi":["192.168.1.0/24"]}'
+  eq "the other the Wi-Fi's name, spaces and all" \
+     "$(jq -c '.route.rules[] | select(has("wifi_ssid")) | .wifi_ssid' <<<"$IC")" '["Home","Home 5G"]'
+  eq "at home, lookups are answered by the network's own resolver" \
+     "$(jq -r '[.dns.rules[] | "\(.action) \(.server) \(keys - ["action", "server"] | join(","))"] | join("; ")' <<<"$IC")" \
+     "route local network_interface_address; route local wifi_ssid"
+  eq "away, by the resolver behind the proxy" "$(jq -r '.dns.final' <<<"$IC")" "remote"
+  eq "the home LAN still goes through the proxy while away" \
+     "$(jq -r '[.route.rules[] | select(has("ip_cidr")) | "\(.outbound) \(.network) \(.ip_cidr | join(","))"] | join(";")' <<<"$IC")" \
+     "proxy tcp 192.168.1.0/24"
+  absent "leaves out the rule only command-line builds have" "$IC" "default_interface_address"
+  absent "and the tun option the app does not implement"     "$IC" "strict_route"
+  SSIDS=(); IN=$(emit_ios_conf 2>/dev/null)
+  eq "no home LAN and no Wi-Fi name, no home rules" \
+     "$(jq -r '[.route.rules[] | select(has("network_interface_address") or has("wifi_ssid"))] | length' <<<"$IN")" "0"
+  eq "and no DNS rules either" "$(jq -r '.dns | has("rules")' <<<"$IN")" "false"
+  SSIDS=("Home"); IS=$(emit_ios_conf 2>/dev/null)
+  eq "a Wi-Fi name alone is enough to stay off the tunnel" \
+     "$(jq -r '[.route.rules[] | select(.outbound == "direct") | keys - ["outbound"] | join(",")] | join(";")' <<<"$IS")" \
+     "wifi_ssid;ip_is_private"
+  if command -v sing-box >/dev/null && sb_at_least "$(sing-box version 2>/dev/null | awk 'NR==1{print $3}')" 1 13; then
+    echo "$IC" >"$TMP/ios.json"
+    succeeds "sing-box accepts the profile" sing-box check -c "$TMP/ios.json"
+  else t_skip "sing-box validation of the iOS profile" "needs sing-box 1.13 or later"; fi
+  # The script around it: where the profile lands, who can read it, and what
+  # it refuses.
+  mkdir -p "$TMP/phone" "$TMP/nolink"
+  printf 'vless://%s@vpn.example.org:8443?security=reality&type=tcp&sni=www.example.com&pbk=%s&sid=abcdef0123456789&flow=xtls-rprx-vision#phone\n' \
+    "$T_UUID_ALPHA" "$T_PUB" >"$TMP/phone/reality.url"
+  printf '192.168.1.0/24\n' >"$TMP/phone/home-lan.txt"
+  succeeds "writes a profile from a client directory" "$REPO/ios/sing-box-profile.sh" --ssid Home "$TMP/phone"
+  eq "that only its owner can read" \
+     "$(stat -c %a "$TMP/phone/sing-box-ios.json" 2>/dev/null || stat -f %Lp "$TMP/phone/sing-box-ios.json" 2>/dev/null)" "600"
+  eq "with the home LAN the directory names" \
+     "$(jq -c '[.route.rules[] | select(has("network_interface_address")) | .network_interface_address.wifi[]]' "$TMP/phone/sing-box-ios.json" 2>/dev/null)" \
+     '["192.168.1.0/24"]'
+  fails "leaves no half-written file behind" test -e "$TMP/phone/sing-box-ios.json.new"
+  fails "refuses a link given as an argument"          "$REPO/ios/sing-box-profile.sh" "vless://$T_UUID_ALPHA@vpn.example.org:8443"
+  fails "refuses a Wi-Fi name longer than 32 characters" "$REPO/ios/sing-box-profile.sh" --ssid "$(printf 'x%.0s' {1..33})" "$TMP/phone"
+  fails "refuses a home LAN that is not private"       "$REPO/ios/sing-box-profile.sh" --home-lan 203.0.113.0/24 "$TMP/phone"
+  fails "refuses a directory with no link in it"       "$REPO/ios/sing-box-profile.sh" "$TMP/nolink"
+else t_skip "iOS sing-box profile" "jq not installed"; fi
+
+# ------------------------------------------------------------------ home LAN
+group "Home LAN"
+# Both servers write it to home-lan.txt, and both clients route it into the
+# tunnel, so a prefix that isn't a LAN would send real traffic the wrong way.
+succeeds "accepts a /24 in 192.168/16"            lan_ok 192.168.1.0/24
+succeeds "accepts one in 10/8"                    lan_ok 10.66.60.0/24
+succeeds "accepts one in 172.16/12"               lan_ok 172.19.0.0/16
+fails    "refuses a public prefix"                lan_ok 203.0.113.0/24
+fails    "refuses one wider than its private block" lan_ok 192.168.0.0/15
+fails    "refuses a bare address"                 lan_ok 192.168.1.10
+fails    "refuses a host route"                   lan_ok 192.168.1.10/32
+fails    "refuses an impossible octet"            lan_ok 192.168.300.0/24
+fails    "refuses IPv6"                           lan_ok fd00::/64
+fails    "refuses shell in the prefix"            lan_ok '192.168.1.0/24;id'
+# The rule that keeps a client off the tunnel at home exists from sing-box
+# 1.13, and an older build refuses the whole config over it.
+succeeds "1.14.0 is at least 1.13"                sb_at_least 1.14.0 1 13
+succeeds "so is 1.13.0 itself"                    sb_at_least 1.13.0 1 13
+succeeds "and a 1.13 release candidate"           sb_at_least 1.13.0-rc.2 1 13
+succeeds "and 2.0.0"                              sb_at_least 2.0.0 1 13
+fails    "1.12.9 is not"                          sb_at_least 1.12.9 1 13
+fails    "nor is something that isn't a version"  sb_at_least latest 1 13
+fails    "nor an empty one"                       sb_at_least "" 1 13
+make_fixture "$TMP/h"; enable_amnezia; enable_reality; load_config
+eval "$(sed -n '/^gen_wg_conf()/,/^}/p;/^gen_awg_conf()/,/^}/p;/^gen_reality_url()/,/^}/p;/^gen_reality_env()/,/^}/p;/^write_client_files()/,/^}/p' "$REPO/server/vpnctl")"
+ip() { printf '192.168.1.0/24 src 192.168.1.23\n'; }
+load_client alpha; write_client_files
+eq "the Linux server writes its LAN for clients" "$(cat "$CLIENTS/alpha/home-lan.txt" 2>/dev/null)" "192.168.1.0/24"
+ip() { printf '203.0.113.0/24 src 203.0.113.5\n'; }
+write_client_files
+fails "and none when its address is public" test -e "$CLIENTS/alpha/home-lan.txt"
+unset -f ip
 
 # ------------------------------------------------------------- macOS DNS pin
 group "macOS DNS pin"
@@ -455,6 +617,26 @@ eval "$(sed -n '/^tun_if()/,/^}/p;/^tunnel_routed()/,/^}/p' "$REPO/client/macos/
 eq "finds the tun by its address" "$(tun_if)" "utun4"
 FAKE_ROUTE_IF=utun4; succeeds "routed once the internet goes into it" tunnel_routed
 FAKE_ROUTE_IF=en0;   fails    "not routed while traffic still leaves by Wi-Fi" tunnel_routed
+
+# At home nothing is tunnelled, and 'status' has to say so rather than report
+# DNS going through a tunnel that is sitting idle.
+eval "$(sed -n '/^home_lan()/,/^}/p;/^in_prefix()/,/^}/p;/^at_home()/,/^}/p' "$REPO/client/macos/yanvpn")"
+succeeds "an address inside the prefix"   in_prefix 192.168.18.7 192.168.18.0/24
+fails    "one in the next network over"   in_prefix 192.168.19.7 192.168.18.0/24
+succeeds "one inside a wider prefix"      in_prefix 10.130.4.9 10.128.0.0/9
+fails    "and one just outside it"        in_prefix 10.127.255.255 10.128.0.0/9
+printf '{"route":{"rules":[{"action":"sniff"},{"default_interface_address":["192.168.18.0/24"],"outbound":"direct"}]}}' >"$TMP/home.json"
+printf '{"route":{"rules":[{"action":"sniff"}]}}' >"$TMP/nohome.json"
+ifconfig() {
+  printf 'en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet 192.168.18.7 netmask 0xffffff00 broadcast 192.168.18.255\n'
+  printf 'utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 9000\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n'
+}
+SB_CONF="$TMP/home.json";   eq       "reads the home LAN from the config"                  "$(home_lan)" "192.168.18.0/24"
+SB_CONF="$TMP/home.json";   succeeds "at home when the Mac holds an address on that LAN"   at_home
+SB_CONF="$TMP/nohome.json"; fails    "never at home for a config without the rule"         at_home
+SB_CONF="$TMP/missing.json"; fails   "nor when the config can't be read"                   at_home
+ifconfig() { printf 'en0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tinet 10.130.4.9 netmask 0xfffff000 broadcast 10.130.15.255\n'; }
+SB_CONF="$TMP/home.json";   fails    "not at home on another network"                      at_home
 unset -f ifconfig route
 
 # ------------------------------------------------------------- client helpers
