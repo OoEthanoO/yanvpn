@@ -73,13 +73,16 @@ emit_ios_conf() {
       + { final: "remote", strategy: "ipv4_only" }),
     inbounds: [{
       type: "tun", tag: "tun-in",
-      address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+      # Teredo-prefix IPv6, as on the Mac (client/macos/install.sh): apps then treat
+      # the device as IPv4-only instead of trying IPv6 that home cannot carry.
+      address: ["172.19.0.1/30", "2001:0:dcba:9876::1/126"],
       auto_route: true
     }],
     outbounds: [{
       type: "vless", tag: "proxy",
       server: $host, server_port: $port, uuid: $uuid,
-      flow: "xtls-rprx-vision", network: "tcp",
+      # UDP goes through the tunnel too (QUIC works), as on the Mac since 2026-11-27.
+      flow: "xtls-rprx-vision",
       tls: {
         enabled: true, server_name: $sni,
         utls: { enabled: true, fingerprint: "chrome" },
@@ -90,7 +93,6 @@ emit_ios_conf() {
       rules: ([ { action: "sniff" },
                 { protocol: "dns", action: "hijack-dns" } ]
         + [$home[] | . + { outbound: "direct" }]
-        + [ { network: "udp", port: 443, action: "reject" } ]
         + (if $lan != "" then [{ ip_cidr: [$lan], network: "tcp", outbound: "proxy" }] else [] end)
         + [ { ip_is_private: true, outbound: "direct" },
             { ip_version: 6, action: "reject" } ]),
